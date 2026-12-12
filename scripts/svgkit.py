@@ -262,7 +262,7 @@ def font_css(chars: set[str]) -> str:
         if not cps:
             continue
         wanted -= set(cps)
-        font = TTFont(path)
+        font = TTFont(path, recalcTimestamp=False)  # same bytes every build, so unchanged SVGs stay unchanged
         options = subset.Options()
         options.flavor = "woff2"
         options.name_IDs = []

@@ -1,11 +1,16 @@
 """
 ~/telemetry: contribution analytics drawn from live GitHub data.
 
-Data (no token needed, so the same code runs locally and in Actions):
-  - the contribution calendar from github.com/users/<login>/contributions, the one on the profile.
-    It counts private work only when "Include private contributions on my profile" is on.
-  - profile and repositories from the REST API. GITHUB_TOKEN raises the rate limit. STATS_TOKEN, a
-    token of yours that can read your private repositories, adds their languages to the breakdown.
+Where the numbers come from:
+  - The public view: your contribution calendar and totals as anyone sees them. In Actions this is
+    the GraphQL API with GITHUB_TOKEN; locally, without a token, the calendar on your profile page.
+    It has private work only as anonymous counts, and only while "Include private contributions on
+    my profile" is on.
+  - Your private commits, with STATS_TOKEN: a read-only token of yours that can see all your
+    repositories. Only the number of commits per day and whether the repository is private are
+    kept; repository names never leave GitHub. They're added to the public calendar day by day,
+    unless the profile already shares private counts (then they're in it already).
+  - Languages, from the REST API: your public repositories, or all of them with STATS_TOKEN.
 """
 
 from __future__ import annotations
@@ -18,8 +23,8 @@ from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 
 from svgkit import (
-    EASE, FG, FULL_W, GUTTER, MUTED, MUTED_BG, SIGNAL, document, hline, ledger, ledger_width, live_dot,
-    odometer, once, panel, pct, text, title_bar, uid, vline, width,
+    FG, FULL_W, GUTTER, MUTED, MUTED_BG, SIGNAL, document, hline, ledger, ledger_width, live_dot,
+    odometer, once, panel, text, title_bar, uid, vline, width,
 )
 
 LOGIN = "Parzival32"
@@ -38,8 +43,21 @@ def _get(url: str, token: str | None = None, accept: str = "application/vnd.gith
         return res.read()
 
 
+def graphql(token: str, query: str, variables: dict | None = None) -> dict:
+    req = urllib.request.Request(
+        "https://api.github.com/graphql",
+        data=json.dumps({"query": query, "variables": variables or {}}).encode(),
+        headers={"User-Agent": UA, "Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as res:
+        response = json.loads(res.read())
+    if response.get("errors"):
+        raise RuntimeError("; ".join(e.get("message", "?") for e in response["errors"]))
+    return response["data"]
+
+
 def fetch_calendar(login: str) -> list[tuple[str, int, int]]:
-    """(date, contributions, level 0–4) for every day on the profile's contribution graph."""
+    """(date, contributions, level 0–4) for every day on the profile page's contribution graph."""
     page = _get(f"https://github.com/users/{login}/contributions", accept="text/html").decode()
     cells = re.findall(r'data-date="(\d{4}-\d{2}-\d{2})" id="(contribution-day-component-\d+-\d+)" data-level="(\d)"', page)
     tips = dict(re.findall(r'for="(contribution-day-component-\d+-\d+)"[^>]*>([^<]*)</tool-tip>', page))
@@ -54,6 +72,121 @@ def fetch_calendar(login: str) -> list[tuple[str, int, int]]:
     return sorted(days)
 
 
+PUBLIC_QUERY = """
+query($login: String!) {
+  user(login: $login) {
+    contributionsCollection {
+      totalCommitContributions
+      totalPullRequestContributions
+      totalPullRequestReviewContributions
+      totalIssueContributions
+      totalRepositoriesWithContributedCommits
+      restrictedContributionsCount
+      contributionCalendar { weeks { contributionDays { date contributionCount contributionLevel } } }
+    }
+  }
+}
+"""
+LEVELS = {"NONE": 0, "FIRST_QUARTILE": 1, "SECOND_QUARTILE": 2, "THIRD_QUARTILE": 3, "FOURTH_QUARTILE": 4}
+
+
+def parse_public(data: dict) -> tuple[list, dict]:
+    """The public calendar and totals. restricted > 0 means the profile shares private counts,
+    so they're in the calendar already."""
+    c = data["user"]["contributionsCollection"]
+    days = sorted(
+        (d["date"], d["contributionCount"], LEVELS[d["contributionLevel"]])
+        for week in c["contributionCalendar"]["weeks"] for d in week["contributionDays"]
+    )
+    totals = {
+        "commits": c["totalCommitContributions"],
+        "pull_requests": c["totalPullRequestContributions"],
+        "reviews": c["totalPullRequestReviewContributions"],
+        "issues": c["totalIssueContributions"],
+        "repos": c["totalRepositoriesWithContributedCommits"],
+        "restricted": c["restrictedContributionsCount"],
+    }
+    return days, totals
+
+
+# Commits per repository per day, in windows short enough that no repository has more than the
+# 100 days one page holds.
+PRIVATE_QUERY = """
+query($from: DateTime!, $to: DateTime!) {
+  viewer {
+    login
+    contributionsCollection(from: $from, to: $to) {
+      restrictedContributionsCount
+      commitContributionsByRepository(maxRepositories: 100) {
+        repository { id isPrivate }
+        contributions(first: 100) { totalCount nodes { occurredAt commitCount } }
+      }
+    }
+  }
+}
+"""
+WINDOW_DAYS = 90
+
+
+def contribution_day(occurred_at: str) -> str:
+    """occurredAt is the start of the day in your time zone, written in UTC: Croatia's 12 Dec is
+    2026-12-11T23:00:00Z. Half a day later is safely inside the right day."""
+    moment = datetime.fromisoformat(occurred_at.replace("Z", "+00:00")) + timedelta(hours=12)
+    return moment.date().isoformat()
+
+
+def parse_private(windows: list[dict], login: str) -> tuple[Counter, int, int]:
+    """Private commits per day, how many private repositories had them, and how many contributions
+    the token still couldn't see. Windows may overlap: each repository-day counts once."""
+    seen: dict[tuple[str, str], int] = {}
+    hidden = 0
+    for data in windows:
+        viewer = data["viewer"]
+        if viewer["login"].lower() != login.lower():
+            raise RuntimeError(f"STATS_TOKEN belongs to {viewer['login']}, not {login}")
+        c = viewer["contributionsCollection"]
+        hidden = max(hidden, c["restrictedContributionsCount"])
+        for repo in c["commitContributionsByRepository"]:
+            if not repo["repository"]["isPrivate"]:
+                continue
+            for node in repo["contributions"]["nodes"]:
+                seen[(repo["repository"]["id"], node["occurredAt"])] = node["commitCount"]
+    per_day: Counter = Counter()
+    for (_, occurred_at), n in seen.items():
+        per_day[contribution_day(occurred_at)] += n
+    return per_day, len({repo for repo, _ in seen}), hidden
+
+
+def fetch_private(login: str, token: str, first: date, last: date) -> tuple[Counter, int, int]:
+    windows, start = [], first - timedelta(days=1)
+    while start <= last:
+        end = min(start + timedelta(days=WINDOW_DAYS), last + timedelta(days=1))
+        windows.append(graphql(token, PRIVATE_QUERY, {"from": f"{start}T00:00:00Z", "to": f"{end}T23:59:59Z"}))
+        start = end
+    return parse_private(windows, login)
+
+
+def with_levels(counts: dict[str, int]) -> list[tuple[str, int, int]]:
+    """Levels 0–4 like GitHub's: nothing, then the quartiles of the days with something."""
+    busy = sorted(n for n in counts.values() if n)
+    if not busy:
+        return sorted((d, n, 0) for d, n in counts.items())
+    cuts = [busy[int((len(busy) - 1) * f)] for f in (0.25, 0.5, 0.75)]
+    top = busy[-1]
+
+    def level(n: int) -> int:
+        return 0 if not n else 4 if n == top else 1 + sum(n > c for c in cuts)
+
+    return sorted((d, n, level(n)) for d, n in counts.items())
+
+
+def merge(days: list, private: Counter, shared: bool) -> list:
+    """The public calendar plus private commits, unless the profile already shares them."""
+    if shared or not private:
+        return days
+    return with_levels({d: n + private.get(d, 0) for d, n, _ in days})
+
+
 def fetch_languages(login: str, token: str | None, private_token: str | None) -> tuple[dict[str, int], int]:
     if private_token:
         url, token = "https://api.github.com/user/repos?affiliation=owner&per_page=100", private_token
@@ -66,105 +199,80 @@ def fetch_languages(login: str, token: str | None, private_token: str | None) ->
     return dict(total.most_common()), len(repos)
 
 
-CONTRIBUTIONS_QUERY = """
-query {
-  viewer {
-    login
-    contributionsCollection {
-      totalCommitContributions
-      totalPullRequestContributions
-      totalPullRequestReviewContributions
-      totalIssueContributions
-      totalRepositoriesWithContributedCommits
-      commitContributionsByRepository(maxRepositories: 100) {
-        repository { isPrivate }
-        contributions { totalCount }
-      }
-      contributionCalendar {
-        weeks { contributionDays { date contributionCount contributionLevel } }
-      }
-    }
-  }
-}
-"""
-LEVELS = {"NONE": 0, "FIRST_QUARTILE": 1, "SECOND_QUARTILE": 2, "THIRD_QUARTILE": 3, "FOURTH_QUARTILE": 4}
-
-
-def parse_contributions(response: dict, login: str) -> tuple[list, dict]:
-    """The calendar and commit totals from CONTRIBUTIONS_QUERY. Only counts and an is-private flag
-    are kept: private repository names never leave GitHub."""
-    if response.get("errors"):
-        raise RuntimeError("; ".join(e.get("message", "?") for e in response["errors"]))
-    viewer = response["data"]["viewer"]
-    if viewer["login"].lower() != login.lower():
-        raise RuntimeError(f"STATS_TOKEN belongs to {viewer['login']}, not {login}")
-    c = viewer["contributionsCollection"]
-    days = sorted(
-        (d["date"], d["contributionCount"], LEVELS[d["contributionLevel"]])
-        for week in c["contributionCalendar"]["weeks"] for d in week["contributionDays"]
-    )
-    private = sum(r["contributions"]["totalCount"] for r in c["commitContributionsByRepository"] if r["repository"]["isPrivate"])
-    public = sum(r["contributions"]["totalCount"] for r in c["commitContributionsByRepository"] if not r["repository"]["isPrivate"])
-    commits = {
-        "total": c["totalCommitContributions"],
-        "private": private,
-        "public": public,
-        "repos": c["totalRepositoriesWithContributedCommits"],
-        "pull_requests": c["totalPullRequestContributions"],
-        "reviews": c["totalPullRequestReviewContributions"],
-        "issues": c["totalIssueContributions"],
-    }
-    return days, commits
-
-
-def fetch_contributions(login: str, token: str) -> tuple[list, dict]:
-    req = urllib.request.Request(
-        "https://api.github.com/graphql",
-        data=json.dumps({"query": CONTRIBUTIONS_QUERY}).encode(),
-        headers={"User-Agent": UA, "Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as res:
-        return parse_contributions(json.loads(res.read()), login)
+def warn(message: str) -> None:
+    print(f"::warning::{message}")
 
 
 def fetch(login: str = LOGIN) -> dict:
     token = os.environ.get("GITHUB_TOKEN") or None
     private_token = os.environ.get("STATS_TOKEN") or None
     profile = json.loads(_get(f"https://api.github.com/users/{login}", token))
+
+    private_langs = bool(private_token)
     try:
         languages, repo_count = fetch_languages(login, token, private_token)
     except Exception as e:
         if not private_token:
             raise
-        print(f"::warning::STATS_TOKEN could not list your repositories, counting public ones only: {e}")
+        warn(f"STATS_TOKEN could not list your repositories, counting public ones only: {e}")
         languages, repo_count = fetch_languages(login, token, None)
-        private_token_repos = False
-    else:
-        private_token_repos = bool(private_token)
+        private_langs = False
 
-    # With your own token, the calendar and commit totals include private repositories whatever the
-    # profile setting says. Without it, the public calendar counts private work only when
-    # "Include private contributions on my profile" is on, and per-repository commits aren't known.
-    days, commits, source = None, None, "public calendar"
+    # The public view: the calendar and totals anyone can see.
+    if token:
+        days, public = parse_public(graphql(token, PUBLIC_QUERY, {"login": login}))
+        source = "GraphQL"
+    else:
+        days, public, source = fetch_calendar(login), None, "profile page"
+    public_total = sum(n for _, n, _ in days)
+    shared = bool(public and public["restricted"])
+
+    # Your private commits, added day by day.
+    private, private_repos, private_total = Counter(), 0, None
     if private_token:
         try:
-            days, commits = fetch_contributions(login, private_token)
-            source = "GraphQL with STATS_TOKEN"
-        except Exception as e:  # keep the daily build going on the public calendar, but say why
-            print(f"::warning::STATS_TOKEN could not read your contributions, using the public calendar instead: {e}")
-    if days is None:
-        days = fetch_calendar(login)
-    print(f"contributions: {sum(n for _, n, _ in days)} from the {source}" + (f", commits: {commits['total']}" if commits else ""))
+            first, last = date.fromisoformat(days[0][0]), date.fromisoformat(days[-1][0])
+            private, private_repos, hidden = fetch_private(login, private_token, first, last)
+            private = Counter({d: n for d, n in private.items() if first <= date.fromisoformat(d) <= last})
+            private_total = sum(private.values())
+            if hidden:
+                warn(f"STATS_TOKEN still can't see {hidden} of your contributions. Give it access to all "
+                     "repositories with Contents: read-only, or use a classic token with the repo scope.")
+        except Exception as e:
+            warn(f"STATS_TOKEN could not read your private commits, showing public data only: {e}")
+            private, private_total = Counter(), None
+    merged = merge(days, private, shared)
+
+    commits = None
+    if private_total is not None and public:
+        commits = {
+            "total": public["commits"] + private_total,
+            "private": private_total,
+            "public": public["commits"],
+            "repos": public["repos"] + private_repos,
+            "pull_requests": public["pull_requests"],
+            "reviews": public["reviews"],
+            "issues": public["issues"],
+        }
+    sources = {
+        "calendar": source,
+        "public_contributions": public_total,
+        "private_commits": private_total,
+        "profile_shares_private": shared,
+        "graph_total": sum(n for _, n, _ in merged),
+    }
+    print("telemetry sources: " + json.dumps(sources))
     return {
         "login": login,
         "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
-        "days": days,
+        "days": merged,
         "commits": commits,
+        "sources": sources,
         "since": profile["created_at"][:10],
         "public_repos": profile["public_repos"],
         "languages": languages,
         "language_repos": repo_count,
-        "private_repos_included": private_token_repos,
+        "private_repos_included": private_langs,
     }
 
 
@@ -435,7 +543,8 @@ def render(data: dict) -> str:
 
     # Source line.
     body.append(hline(x0, x0 + w, y))
-    source = f"Source: github.com/{data['login']} · on GitHub since {data['since'][:4]} · refreshed daily by a workflow in this repo"
+    private_note = " and private repos, counts only" if (data.get("sources") or {}).get("private_commits") else ""
+    source = f"Source: github.com/{data['login']}{private_note} · on GitHub since {data['since'][:4]} · refreshed daily by a workflow in this repo"
     body.append(ledger(left, y + 27, source, 11, MUTED))
 
     label = (f"GitHub telemetry for {data['login']}: {a['total']} contributions in the last year over {a['active']} active days, "
