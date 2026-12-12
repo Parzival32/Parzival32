@@ -36,9 +36,9 @@ jobs:
         run: python scripts/build.py
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Optional: a read-only token of yours. With it, commits and languages from your
-          # private repositories count too (counts only, never their names). Without it, the
-          # public contribution calendar is used, and only public repositories' languages.
+          # Optional: a fine-grained token of yours with access to All repositories and
+          # Contents: read-only. With it, your private commits and languages count too (numbers
+          # only, never repository names). Without it, only public data is used.
           STATS_TOKEN: ${{ secrets.STATS_TOKEN }}
 
       - name: Commit what changed

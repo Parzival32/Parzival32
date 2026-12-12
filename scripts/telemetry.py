@@ -6,11 +6,13 @@ Where the numbers come from:
     the GraphQL API with GITHUB_TOKEN; locally, without a token, the calendar on your profile page.
     It has private work only as anonymous counts, and only while "Include private contributions on
     my profile" is on.
-  - Your private commits, with STATS_TOKEN: a read-only token of yours that can see all your
-    repositories. Only the number of commits per day and whether the repository is private are
-    kept; repository names never leave GitHub. They're added to the public calendar day by day,
-    unless the profile already shares private counts (then they're in it already).
-  - Languages, from the REST API: your public repositories, or all of them with STATS_TOKEN.
+  - Your private commits, with STATS_TOKEN: a fine-grained token of yours with access to all
+    repositories and Contents: read-only. The script counts your commits on each private
+    repository's default branch, like GitHub does, and keeps only the number per day; repository
+    names never leave GitHub. They're added to the public calendar day by day, unless the profile
+    already shares private counts (then they're in it already).
+  - Languages, from the REST API: your public repositories, or all of them with STATS_TOKEN, each
+    repository weighing the same.
 """
 
 from __future__ import annotations
@@ -18,9 +20,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from svgkit import (
     FG, FULL_W, GUTTER, MUTED, MUTED_BG, SIGNAL, document, hline, ledger, ledger_width, live_dot,
@@ -109,61 +113,49 @@ def parse_public(data: dict) -> tuple[list, dict]:
     return days, totals
 
 
-# Commits per repository per day, in windows short enough that no repository has more than the
-# 100 days one page holds.
-PRIVATE_QUERY = """
-query($from: DateTime!, $to: DateTime!) {
-  viewer {
-    login
-    contributionsCollection(from: $from, to: $to) {
-      restrictedContributionsCount
-      commitContributionsByRepository(maxRepositories: 100) {
-        repository { id isPrivate }
-        contributions(first: 100) { totalCount nodes { occurredAt commitCount } }
-      }
-    }
-  }
-}
-"""
-WINDOW_DAYS = 90
+TIMEZONE = ZoneInfo("Europe/Zagreb")  # content/site.md: commit times become days in this zone
 
 
-def contribution_day(occurred_at: str) -> str:
-    """occurredAt is the start of the day in your time zone, written in UTC: Croatia's 12 Dec is
-    2026-12-11T23:00:00Z. Half a day later is safely inside the right day."""
-    moment = datetime.fromisoformat(occurred_at.replace("Z", "+00:00")) + timedelta(hours=12)
-    return moment.date().isoformat()
+def paged(url: str, token: str | None, per_page: int = 100):
+    """Every item of a paged REST list. An empty repository answers 409: no items."""
+    page = 1
+    while True:
+        sep = "&" if "?" in url else "?"
+        try:
+            items = json.loads(_get(f"{url}{sep}per_page={per_page}&page={page}", token))
+        except urllib.error.HTTPError as e:
+            if e.code == 409:
+                return
+            raise
+        yield from items
+        if len(items) < per_page:
+            return
+        page += 1
 
 
-def parse_private(windows: list[dict], login: str) -> tuple[Counter, int, int]:
-    """Private commits per day, how many private repositories had them, and how many contributions
-    the token still couldn't see. Windows may overlap: each repository-day counts once."""
-    seen: dict[tuple[str, str], int] = {}
-    hidden = 0
-    for data in windows:
-        viewer = data["viewer"]
-        if viewer["login"].lower() != login.lower():
-            raise RuntimeError(f"STATS_TOKEN belongs to {viewer['login']}, not {login}")
-        c = viewer["contributionsCollection"]
-        hidden = max(hidden, c["restrictedContributionsCount"])
-        for repo in c["commitContributionsByRepository"]:
-            if not repo["repository"]["isPrivate"]:
-                continue
-            for node in repo["contributions"]["nodes"]:
-                seen[(repo["repository"]["id"], node["occurredAt"])] = node["commitCount"]
-    per_day: Counter = Counter()
-    for (_, occurred_at), n in seen.items():
-        per_day[contribution_day(occurred_at)] += n
-    return per_day, len({repo for repo, _ in seen}), hidden
+def commit_days(repo_url: str, login: str, token: str | None, first: date, last: date, per_page: int = 100) -> Counter:
+    """Your commits on a repository's default branch, per day in TIMEZONE. That's what GitHub counts
+    as contributions: commits on the default branch whose email is linked to your account."""
+    since = f"{first - timedelta(days=1)}T00:00:00Z"
+    days: Counter = Counter()
+    for c in paged(f"{repo_url}/commits?author={login}&since={since}", token, per_page):
+        when = datetime.fromisoformat(c["commit"]["author"]["date"].replace("Z", "+00:00")).astimezone(TIMEZONE).date()
+        if first <= when <= last:
+            days[when.isoformat()] += 1
+    return days
 
 
 def fetch_private(login: str, token: str, first: date, last: date) -> tuple[Counter, int, int]:
-    windows, start = [], first - timedelta(days=1)
-    while start <= last:
-        end = min(start + timedelta(days=WINDOW_DAYS), last + timedelta(days=1))
-        windows.append(graphql(token, PRIVATE_QUERY, {"from": f"{start}T00:00:00Z", "to": f"{end}T23:59:59Z"}))
-        start = end
-    return parse_private(windows, login)
+    """Commits per day across your private repositories, how many had commits, and how many were
+    read. Only counts leave GitHub, never repository names."""
+    repos = [r for r in paged("https://api.github.com/user/repos?affiliation=owner&visibility=private", token) if not r["fork"]]
+    total: Counter = Counter()
+    active = 0
+    for repo in repos:
+        days = commit_days(repo["url"], login, token, first, last)
+        active += bool(days)
+        total.update(days)
+    return total, active, len(repos)
 
 
 def with_levels(counts: dict[str, int]) -> list[tuple[str, int, int]]:
@@ -188,15 +180,24 @@ def merge(days: list, private: Counter, shared: bool) -> list:
 
 
 def fetch_languages(login: str, token: str | None, private_token: str | None) -> tuple[dict[str, int], int]:
+    """Language shares averaged over your repositories, each repository weighing the same, so one
+    with a lot of generated code can't stand for all of them. Values are parts per million."""
     if private_token:
-        url, token = "https://api.github.com/user/repos?affiliation=owner&per_page=100", private_token
+        url, token = "https://api.github.com/user/repos?affiliation=owner", private_token
     else:
-        url = f"https://api.github.com/users/{login}/repos?type=owner&per_page=100"
-    repos = [r for r in json.loads(_get(url, token)) if not r["fork"] and r["name"] not in SKIP_REPOS]
-    total: Counter = Counter()
+        url = f"https://api.github.com/users/{login}/repos?type=owner"
+    repos = [r for r in paged(url, token) if not r["fork"] and r["name"] not in SKIP_REPOS]
+    shares: Counter = Counter()
+    counted = 0
     for repo in repos:
-        total.update(json.loads(_get(repo["languages_url"], token)))
-    return dict(total.most_common()), len(repos)
+        sizes = json.loads(_get(repo["languages_url"], token))
+        size = sum(sizes.values())
+        if not size:
+            continue
+        counted += 1
+        for name, n in sizes.items():
+            shares[name] += n / size
+    return {name: round(v / counted * 1_000_000) for name, v in shares.most_common()} if counted else {}, counted
 
 
 def warn(message: str) -> None:
@@ -232,12 +233,11 @@ def fetch(login: str = LOGIN) -> dict:
     if private_token:
         try:
             first, last = date.fromisoformat(days[0][0]), date.fromisoformat(days[-1][0])
-            private, private_repos, hidden = fetch_private(login, private_token, first, last)
-            private = Counter({d: n for d, n in private.items() if first <= date.fromisoformat(d) <= last})
+            private, private_repos, scanned = fetch_private(login, private_token, first, last)
             private_total = sum(private.values())
-            if hidden:
-                warn(f"STATS_TOKEN still can't see {hidden} of your contributions. Give it access to all "
-                     "repositories with Contents: read-only, or use a classic token with the repo scope.")
+            if not scanned:
+                warn("STATS_TOKEN sees no private repositories. Set its repository access to All repositories "
+                     "with Contents: read-only.")
         except Exception as e:
             warn(f"STATS_TOKEN could not read your private commits, showing public data only: {e}")
             private, private_total = Counter(), None
@@ -523,7 +523,7 @@ def render(data: dict) -> str:
             shown.append(("Other", other))
         scope = "public and private" if data.get("private_repos_included") else "public"
         body.append(ledger(left, y + 36, "Languages"))
-        body.append(ledger(right, y + 36, f"By code size · {data['language_repos']} {scope} {plural(data['language_repos'], 'repo')}", 12, MUTED, "end"))
+        body.append(ledger(right, y + 36, f"Averaged over {data['language_repos']} {scope} {plural(data['language_repos'], 'repo')}", 12, MUTED, "end"))
         bx = left
         for i, (name, v) in enumerate(shown):
             seg = (right - left) * v / total
